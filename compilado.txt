@@ -1,0 +1,2294 @@
+COMPILADO DE ARCHIVOS 
+ 
+ 
+================================= 
+.env 
+================================= 
+ 
+PORT=3000
+MONGODB_URI=mongodb://localhost:27017/video-platform
+JWT_SECRET=tu_clave_secreta_super_segura_123456789
+JWT_EXPIRES_IN=20m
+QR_EXPIRES_IN=7d
+VIDEO_ENCRYPTION_KEY=clave_aes_128_32_bytes_1234567890123456
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=admin123
+UPLOAD_PATH=./uploads
+HLS_PATH=./hls
+FRONTEND_URL=http://localhost:3001 
+================================= 
+package.json 
+================================= 
+ 
+{
+  "name": "video-platform-backend",
+  "version": "1.0.0",
+  "description": "Video platform with QR access and credit system",
+  "main": "src/app.js",
+  "scripts": {
+    "start": "node src/app.js",
+    "dev": "nodemon src/app.js",
+    "process-video": "node scripts/process-video.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "mongoose": "^7.0.3",
+    "bcryptjs": "^2.4.3",
+    "jsonwebtoken": "^9.0.0",
+    "cors": "^2.8.5",
+    "helmet": "^7.0.0",
+    "express-rate-limit": "^6.7.0",
+    "dotenv": "^16.0.3",
+    "uuid": "^9.0.0",
+    "qrcode": "^1.5.3",
+    "multer": "^1.4.5-lts.1",
+    "fluent-ffmpeg": "^2.1.2",
+    "crypto-js": "^4.1.1",
+    "express-session": "^1.17.3",
+    "connect-mongo": "^5.0.0"
+  },
+  "devDependencies": {
+    "nodemon": "^2.0.22"
+  }
+} 
+================================= 
+scripts\seedAdmin.js 
+================================= 
+ 
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+const User = require('../src/models/User');
+require('dotenv').config();
+
+const createAdmin = async () => {
+  try {
+    await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/video-platform');
+    
+    const adminExists = await User.findOne({ role: 'admin' });
+    if (adminExists) {
+      console.log('✅ Admin ya existe');
+      process.exit(0);
+    }
+
+    const admin = new User({
+      username: process.env.ADMIN_USERNAME || 'admin',
+      email: 'admin@video-platform.com',
+      password: process.env.ADMIN_PASSWORD || 'admin123',
+      role: 'admin',
+      credits: 1000,
+      isActive: true
+    });
+
+    await admin.save();
+    console.log('✅ Admin creado exitosamente');
+    console.log(`👤 Usuario: ${admin.username}`);
+    console.log(`🔑 Contraseña: ${process.env.ADMIN_PASSWORD || 'admin123'}`);
+    
+    process.exit(0);
+  } catch (error) {
+    console.error('❌ Error creando admin:', error);
+    process.exit(1);
+  }
+};
+
+createAdmin(); 
+================================= 
+src\app.js 
+================================= 
+ 
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const path = require('path');
+require('dotenv').config();
+
+const connectDB = require('./config/database');
+const { sessionTimer } = require('./middlewares/sessionTimer');
+
+// Importar rutas
+const authRoutes = require('./routes/authRoutes');
+const groupRoutes = require('./routes/groupRoutes');
+const videoRoutes = require('./routes/videoRoutes');
+const qrRoutes = require('./routes/qrRoutes');
+const adminRoutes = require('./routes/adminRoutes');
+
+// Inicializar app
+const app = express();
+
+// Conectar a MongoDB
+connectDB();
+
+// Middlewares de seguridad
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", "data:", "blob:"],
+      mediaSrc: ["'self'", "blob:"],
+      connectSrc: ["'self'"]
+    }
+  }
+}));
+
+// Rate limiting
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutos
+  max: 100 // límite de 100 peticiones por ventana
+});
+app.use('/api', limiter);
+
+// CORS
+app.use(cors({
+  origin: process.env.FRONTEND_URL || 'http://localhost:3001',
+  credentials: true
+}));
+
+// Body parser
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// Archivos estáticos
+app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+app.use('/hls', express.static(path.join(__dirname, '../hls')));
+
+// Middleware de sesión
+app.use(sessionTimer);
+
+// Rutas
+app.use('/api/auth', authRoutes);
+app.use('/api/groups', groupRoutes);
+app.use('/api/videos', videoRoutes);
+app.use('/api/qr', qrRoutes);
+app.use('/api/admin', adminRoutes);
+
+// Ruta de health check
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'OK',
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime()
+  });
+});
+
+// Manejo de errores
+app.use((err, req, res, next) => {
+  console.error('Error:', err.stack);
+  
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'FILE_TOO_LARGE') {
+      return res.status(413).json({
+        success: false,
+        message: 'El archivo es demasiado grande (máx 1GB)'
+      });
+    }
+  }
+  
+  res.status(err.status || 500).json({
+    success: false,
+    message: err.message || 'Error interno del servidor'
+  });
+});
+
+// Iniciar servidor
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`🚀 Servidor corriendo en http://localhost:${PORT}`);
+  console.log(`📡 API disponible en http://localhost:${PORT}/api`);
+});
+
+module.exports = app; 
+================================= 
+src\config\database.js 
+================================= 
+ 
+const mongoose = require('mongoose');
+require('dotenv').config();
+
+const connectDB = async () => {
+  try {
+    await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/video-platform', {
+      useNewUrlParser: true,
+      useUnifiedTopology: true,
+    });
+    console.log('✅ MongoDB conectado exitosamente');
+  } catch (error) {
+    console.error('❌ Error conectando a MongoDB:', error);
+    process.exit(1);
+  }
+};
+
+module.exports = connectDB; 
+================================= 
+src\controllers\adminController.js 
+================================= 
+ 
+const User = require('../models/User');
+const Group = require('../models/Group');
+const Video = require('../models/Video');
+const QRCode = require('../models/QRCode');
+
+// Asignar rol a usuario
+exports.assignRole = async (req, res) => {
+  try {
+    const { userId, role } = req.body;
+
+    if (!['admin', 'creator', 'viewer'].includes(role)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Rol inválido'
+      });
+    }
+
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'Usuario no encontrado'
+      });
+    }
+
+    // No permitir cambiar el rol de un admin (excepto otro admin)
+    if (user.role === 'admin' && req.user.role === 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'No puedes modificar el rol de otro admin'
+      });
+    }
+
+    user.role = role;
+    await user.save();
+
+    res.json({
+      success: true,
+      message: 'Rol actualizado exitosamente',
+      data: {
+        userId: user._id,
+        username: user.username,
+        role: user.role
+      }
+    });
+  } catch (error) {
+    console.error('Error en assignRole:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error asignando rol'
+    });
+  }
+};
+
+// Dar créditos a un creador
+exports.giveCredits = async (req, res) => {
+  try {
+    const { userId, amount } = req.body;
+
+    if (!amount || amount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cantidad de créditos inválida'
+      });
+    }
+
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'Usuario no encontrado'
+      });
+    }
+
+    if (user.role !== 'creator' && user.role !== 'admin') {
+      return res.status(400).json({
+        success: false,
+        message: 'Solo se pueden dar créditos a creadores o admins'
+      });
+    }
+
+    user.credits += amount;
+    await user.save();
+
+    res.json({
+      success: true,
+      message: `Se añadieron ${amount} créditos a ${user.username}`,
+      data: {
+        userId: user._id,
+        username: user.username,
+        credits: user.credits
+      }
+    });
+  } catch (error) {
+    console.error('Error en giveCredits:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error dando créditos'
+    });
+  }
+};
+
+// Obtener estadísticas del sistema
+exports.getSystemStats = async (req, res) => {
+  try {
+    const [
+      totalUsers,
+      totalCreators,
+      totalGroups,
+      totalVideos,
+      totalQRs,
+      totalViews
+    ] = await Promise.all([
+      User.countDocuments(),
+      User.countDocuments({ role: 'creator' }),
+      Group.countDocuments(),
+      Video.countDocuments(),
+      QRCode.countDocuments(),
+      Video.aggregate([{ $group: { _id: null, total: { $sum: '$views' } } }])
+    ]);
+
+    res.json({
+      success: true,
+      data: {
+        users: {
+          total: totalUsers,
+          creators: totalCreators,
+          viewers: totalUsers - totalCreators - 1 // menos admin
+        },
+        content: {
+          groups: totalGroups,
+          videos: totalVideos,
+          qrCodes: totalQRs
+        },
+        engagement: {
+          totalViews: totalViews[0]?.total || 0
+        }
+      }
+    });
+  } catch (error) {
+    console.error('Error en getSystemStats:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo estadísticas'
+    });
+  }
+};
+
+// Obtener todos los usuarios (admin)
+exports.getAllUsers = async (req, res) => {
+  try {
+    const users = await User.find()
+      .select('-password -sessionToken')
+      .sort({ createdAt: -1 });
+
+    res.json({
+      success: true,
+      data: users
+    });
+  } catch (error) {
+    console.error('Error en getAllUsers:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo usuarios'
+    });
+  }
+};
+
+// Obtener todos los grupos (admin)
+exports.getAllGroups = async (req, res) => {
+  try {
+    const groups = await Group.find()
+      .populate('creator', 'username email')
+      .populate('videos', 'title views')
+      .sort({ createdAt: -1 });
+
+    res.json({
+      success: true,
+      data: groups
+    });
+  } catch (error) {
+    console.error('Error en getAllGroups:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo grupos'
+    });
+  }
+}; 
+================================= 
+src\controllers\authController.js 
+================================= 
+ 
+const User = require('../models/User');
+const QRCode = require('../models/QRCode');
+const Group = require('../models/Group');
+const jwt = require('jsonwebtoken');
+const { v4: uuidv4 } = require('uuid');
+
+// Generar token JWT
+const generateToken = (user) => {
+  return jwt.sign(
+    { id: user._id, role: user.role },
+    process.env.JWT_SECRET,
+    { expiresIn: '20m' } // 20 minutos
+  );
+};
+
+// Registrar nuevo usuario (desde QR)
+exports.registerFromQR = async (req, res) => {
+  try {
+    const { username, email, password, qrCode } = req.body;
+
+    // Verificar si el QR es válido
+    const qr = await QRCode.findOne({ code: qrCode });
+    if (!qr || !qr.isValid()) {
+      return res.status(400).json({
+        success: false,
+        message: 'QR inválido o expirado'
+      });
+    }
+
+    // Verificar si usuario ya existe
+    const existingUser = await User.findOne({ 
+      $or: [{ username }, { email }] 
+    });
+    
+    if (existingUser) {
+      return res.status(400).json({
+        success: false,
+        message: 'El usuario o email ya existe. Por favor inicia sesión.'
+      });
+    }
+
+    // Crear nuevo usuario
+    const user = new User({
+      username,
+      email,
+      password,
+      role: 'viewer'
+    });
+
+    // Obtener el grupo del QR
+    const group = await Group.findById(qr.group);
+    if (!group) {
+      return res.status(404).json({
+        success: false,
+        message: 'Grupo no encontrado'
+      });
+    }
+
+    // Agregar el grupo a los accesibles del usuario
+    user.accessibleGroups.push(group._id);
+
+    // Verificar créditos del creador
+    const creator = await User.findById(qr.creator);
+    if (!creator || !creator.hasCredits(1)) {
+      return res.status(402).json({
+        success: false,
+        message: 'El creador no tiene créditos suficientes'
+      });
+    }
+
+    // Consumir crédito del creador
+    await creator.consumeCredits(1);
+
+    // Registrar acceso en historial
+    user.accessHistory.push({
+      groupId: group._id,
+      creatorId: creator._id,
+      creditsConsumed: 1
+    });
+
+    // Registrar uso del QR
+    await qr.registerUse(user._id);
+
+    // Guardar usuario
+    await user.save();
+
+    // Crear sesión de 20 minutos
+    const token = generateToken(user);
+    user.sessionToken = token;
+    user.sessionExpires = new Date(Date.now() + 20 * 60 * 1000); // 20 min
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Usuario registrado y sesión iniciada',
+      data: {
+        user: {
+          id: user._id,
+          username: user.username,
+          email: user.email,
+          role: user.role
+        },
+        token,
+        sessionExpires: user.sessionExpires,
+        groupId: group._id,
+        groupName: group.name
+      }
+    });
+
+  } catch (error) {
+    console.error('Error en registerFromQR:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error registrando usuario'
+    });
+  }
+};
+
+// Login normal (desde QR)
+exports.loginFromQR = async (req, res) => {
+  try {
+    const { username, password, qrCode } = req.body;
+
+    // Verificar QR
+    const qr = await QRCode.findOne({ code: qrCode });
+    if (!qr || !qr.isValid()) {
+      return res.status(400).json({
+        success: false,
+        message: 'QR inválido o expirado'
+      });
+    }
+
+    // Buscar usuario
+    const user = await User.findOne({ username });
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Credenciales inválidas'
+      });
+    }
+
+    // Verificar password
+    const isValidPassword = await user.comparePassword(password);
+    if (!isValidPassword) {
+      return res.status(401).json({
+        success: false,
+        message: 'Credenciales inválidas'
+      });
+    }
+
+    // Verificar si ya tiene acceso a este grupo
+    const group = await Group.findById(qr.group);
+    if (!group) {
+      return res.status(404).json({
+        success: false,
+        message: 'Grupo no encontrado'
+      });
+    }
+
+    // Si no tiene el grupo en accesibles, agregarlo
+    if (!user.accessibleGroups.includes(group._id)) {
+      user.accessibleGroups.push(group._id);
+    }
+
+    // Verificar créditos del creador
+    const creator = await User.findById(qr.creator);
+    if (!creator || !creator.hasCredits(1)) {
+      return res.status(402).json({
+        success: false,
+        message: 'El creador no tiene créditos suficientes'
+      });
+    }
+
+    // Consumir crédito del creador
+    await creator.consumeCredits(1);
+
+    // Registrar acceso
+    user.accessHistory.push({
+      groupId: group._id,
+      creatorId: creator._id,
+      creditsConsumed: 1
+    });
+
+    // Registrar uso del QR
+    await qr.registerUse(user._id);
+
+    // Crear nueva sesión (20 minutos)
+    const token = generateToken(user);
+    user.sessionToken = token;
+    user.sessionExpires = new Date(Date.now() + 20 * 60 * 1000);
+    user.lastLogin = new Date();
+    await user.save();
+
+    res.json({
+      success: true,
+      message: 'Sesión iniciada correctamente',
+      data: {
+        user: {
+          id: user._id,
+          username: user.username,
+          email: user.email,
+          role: user.role,
+          accessibleGroups: user.accessibleGroups
+        },
+        token,
+        sessionExpires: user.sessionExpires,
+        groupId: group._id,
+        groupName: group.name
+      }
+    });
+
+  } catch (error) {
+    console.error('Error en loginFromQR:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error iniciando sesión'
+    });
+  }
+};
+
+// Logout
+exports.logout = async (req, res) => {
+  try {
+    if (req.user) {
+      req.user.sessionToken = null;
+      req.user.sessionExpires = null;
+      await req.user.save();
+    }
+    
+    res.json({
+      success: true,
+      message: 'Sesión cerrada correctamente'
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Error cerrando sesión'
+    });
+  }
+};
+
+// Verificar sesión actual
+exports.checkSession = async (req, res) => {
+  try {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: 'No hay sesión activa'
+      });
+    }
+
+    const timeRemaining = req.user.sessionExpires 
+      ? Math.max(0, Math.floor((new Date(req.user.sessionExpires) - new Date()) / 1000))
+      : 0;
+
+    res.json({
+      success: true,
+      data: {
+        user: {
+          id: req.user._id,
+          username: req.user.username,
+          role: req.user.role
+        },
+        sessionExpires: req.user.sessionExpires,
+        timeRemaining, // segundos
+        accessibleGroups: req.user.accessibleGroups
+      }
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Error verificando sesión'
+    });
+  }
+};
+// Añadir este método para login normal (sin QR)
+
+// Login normal (para admin y usuarios sin QR)
+exports.loginNormal = async (req, res) => {
+  try {
+    const { username, password } = req.body;
+
+    // Buscar usuario
+    const user = await User.findOne({ username });
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Credenciales inválidas'
+      });
+    }
+
+    // Verificar password
+    const isValidPassword = await user.comparePassword(password);
+    if (!isValidPassword) {
+      return res.status(401).json({
+        success: false,
+        message: 'Credenciales inválidas'
+      });
+    }
+
+    // Verificar que el usuario esté activo
+    if (!user.isActive) {
+      return res.status(403).json({
+        success: false,
+        message: 'Usuario inactivo'
+      });
+    }
+
+    // Generar token
+    const token = generateToken(user);
+    user.sessionToken = token;
+    user.sessionExpires = new Date(Date.now() + 20 * 60 * 1000);
+    user.lastLogin = new Date();
+    await user.save();
+
+    res.json({
+      success: true,
+      message: 'Sesión iniciada correctamente',
+      data: {
+        user: {
+          id: user._id,
+          username: user.username,
+          email: user.email,
+          role: user.role,
+          credits: user.credits,
+          accessibleGroups: user.accessibleGroups
+        },
+        token,
+        sessionExpires: user.sessionExpires
+      }
+    });
+
+  } catch (error) {
+    console.error('Error en loginNormal:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error iniciando sesión'
+    });
+  }
+}; 
+================================= 
+src\controllers\groupController.js 
+================================= 
+ 
+const Group = require('../models/Group');
+const Video = require('../models/Video');
+const QRCode = require('../models/QRCode');
+const User = require('../models/User');
+
+// Crear nuevo grupo
+exports.createGroup = async (req, res) => {
+  try {
+    const { name, description, isPublic } = req.body;
+    
+    // Verificar que el usuario sea creador o admin
+    if (!['creator', 'admin'].includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Solo los creadores pueden crear grupos'
+      });
+    }
+
+    const group = new Group({
+      name,
+      description,
+      creator: req.user._id,
+      isPublic: isPublic || false
+    });
+
+    await group.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Grupo creado exitosamente',
+      data: group
+    });
+  } catch (error) {
+    console.error('Error en createGroup:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error creando grupo'
+    });
+  }
+};
+
+// Obtener todos los grupos del usuario (como creador)
+exports.getMyGroups = async (req, res) => {
+  try {
+    const groups = await Group.find({ creator: req.user._id })
+      .populate('videos', 'title duration views')
+      .sort({ createdAt: -1 });
+
+    res.json({
+      success: true,
+      data: groups
+    });
+  } catch (error) {
+    console.error('Error en getMyGroups:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo grupos'
+    });
+  }
+};
+
+// Obtener grupos accesibles para el usuario (como viewer)
+exports.getAccessibleGroups = async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id)
+      .populate({
+        path: 'accessibleGroups',
+        populate: {
+          path: 'videos',
+          select: 'title duration views thumbnail'
+        }
+      });
+
+    res.json({
+      success: true,
+      data: user.accessibleGroups
+    });
+  } catch (error) {
+    console.error('Error en getAccessibleGroups:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo grupos accesibles'
+    });
+  }
+};
+
+// Obtener grupo por ID (con verificación de acceso)
+exports.getGroupById = async (req, res) => {
+  try {
+    const { groupId } = req.params;
+    
+    const group = await Group.findById(groupId)
+      .populate('creator', 'username')
+      .populate('videos');
+
+    if (!group) {
+      return res.status(404).json({
+        success: false,
+        message: 'Grupo no encontrado'
+      });
+    }
+
+    // Verificar acceso
+    const hasAccess = req.user.accessibleGroups.includes(groupId) || 
+                     req.user._id.toString() === group.creator._id.toString() ||
+                     req.user.role === 'admin';
+
+    if (!hasAccess && !group.isPublic) {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes acceso a este grupo'
+      });
+    }
+
+    res.json({
+      success: true,
+      data: group
+    });
+  } catch (error) {
+    console.error('Error en getGroupById:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo grupo'
+    });
+  }
+};
+
+// Actualizar grupo
+exports.updateGroup = async (req, res) => {
+  try {
+    const { groupId } = req.params;
+    const { name, description, isPublic } = req.body;
+
+    const group = await Group.findById(groupId);
+    
+    if (!group) {
+      return res.status(404).json({
+        success: false,
+        message: 'Grupo no encontrado'
+      });
+    }
+
+    // Verificar propiedad
+    if (group.creator.toString() !== req.user._id.toString() && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes permiso para modificar este grupo'
+      });
+    }
+
+    if (name) group.name = name;
+    if (description !== undefined) group.description = description;
+    if (isPublic !== undefined) group.isPublic = isPublic;
+
+    await group.save();
+
+    res.json({
+      success: true,
+      message: 'Grupo actualizado exitosamente',
+      data: group
+    });
+  } catch (error) {
+    console.error('Error en updateGroup:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error actualizando grupo'
+    });
+  }
+};
+
+// Eliminar grupo (y todos sus videos)
+exports.deleteGroup = async (req, res) => {
+  try {
+    const { groupId } = req.params;
+
+    const group = await Group.findById(groupId);
+    
+    if (!group) {
+      return res.status(404).json({
+        success: false,
+        message: 'Grupo no encontrado'
+      });
+    }
+
+    // Verificar propiedad
+    if (group.creator.toString() !== req.user._id.toString() && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes permiso para eliminar este grupo'
+      });
+    }
+
+    // Eliminar todos los videos del grupo
+    await Video.deleteMany({ group: groupId });
+    
+    // Eliminar QR asociado
+    if (group.qrCode) {
+      await QRCode.findByIdAndDelete(group.qrCode);
+    }
+
+    // Eliminar grupo
+    await group.deleteOne();
+
+    res.json({
+      success: true,
+      message: 'Grupo eliminado exitosamente'
+    });
+  } catch (error) {
+    console.error('Error en deleteGroup:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error eliminando grupo'
+    });
+  }
+}; 
+================================= 
+src\controllers\qrController.js 
+================================= 
+ 
+const QRCode = require('../models/QRCode');
+const Group = require('../models/Group');
+const User = require('../models/User');
+const { v4: uuidv4 } = require('uuid');
+const qrcode = require('qrcode');
+
+// Generar QR para un grupo
+exports.generateQR = async (req, res) => {
+  try {
+    const { groupId, maxUses, creditsCost } = req.body;
+    const creatorId = req.user._id;
+
+    // Verificar grupo
+    const group = await Group.findById(groupId);
+    if (!group) {
+      return res.status(404).json({
+        success: false,
+        message: 'Grupo no encontrado'
+      });
+    }
+
+    // Verificar propiedad
+    if (group.creator.toString() !== creatorId.toString() && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes permiso para generar QR para este grupo'
+      });
+    }
+
+    // Verificar que el creador tenga créditos
+    const creator = await User.findById(creatorId);
+    const cost = creditsCost || 1;
+    
+    if (!creator.hasCredits(cost)) {
+      return res.status(402).json({
+        success: false,
+        message: `Créditos insuficientes. Necesitas ${cost} crédito(s)`
+      });
+    }
+
+    // Consumir créditos del creador
+    await creator.consumeCredits(cost);
+
+    // Crear QR
+    const qrCode = new QRCode({
+      group: groupId,
+      creator: creatorId,
+      creditsCost: cost,
+      maxUses: maxUses || 50,
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) // 7 días
+    });
+
+    await qrCode.save();
+
+    // Asociar QR al grupo
+    group.qrCode = qrCode._id;
+    await group.save();
+
+    // Generar imagen QR
+    const baseUrl = process.env.FRONTEND_URL || 'http://localhost:3001';
+    const qrData = `${baseUrl}/access/${qrCode.code}`;
+    
+    const qrImage = await qrcode.toDataURL(qrData, {
+      errorCorrectionLevel: 'H',
+      margin: 2,
+      width: 300
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'QR generado exitosamente',
+      data: {
+        qrCode: {
+          id: qrCode._id,
+          code: qrCode.code,
+          groupId: groupId,
+          groupName: group.name,
+          maxUses: qrCode.maxUses,
+          usedCount: qrCode.usedCount,
+          expiresAt: qrCode.expiresAt,
+          creditsCost: qrCode.creditsCost
+        },
+        qrImage,
+        qrUrl: qrData
+      }
+    });
+  } catch (error) {
+    console.error('Error en generateQR:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error generando QR'
+    });
+  }
+};
+
+// Obtener información de QR (para escaneo)
+exports.getQRInfo = async (req, res) => {
+  try {
+    const { qrCode } = req.params;
+
+    const qr = await QRCode.findOne({ code: qrCode })
+      .populate('group', 'name description')
+      .populate('creator', 'username');
+
+    if (!qr) {
+      return res.status(404).json({
+        success: false,
+        message: 'QR no encontrado'
+      });
+    }
+
+    if (!qr.isValid()) {
+      return res.status(400).json({
+        success: false,
+        message: 'QR inválido o expirado',
+        data: {
+          isValid: false,
+          reason: qr.usedCount >= qr.maxUses ? 'Límite de usos alcanzado' : 'QR expirado'
+        }
+      });
+    }
+
+    res.json({
+      success: true,
+      data: {
+        qr: {
+          code: qr.code,
+          groupId: qr.group._id,
+          groupName: qr.group.name,
+          groupDescription: qr.group.description,
+          creator: qr.creator.username,
+          remainingUses: qr.maxUses - qr.usedCount,
+          expiresAt: qr.expiresAt
+        },
+        requiresLogin: true
+      }
+    });
+  } catch (error) {
+    console.error('Error en getQRInfo:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo información del QR'
+    });
+  }
+};
+
+// Obtener todos los QR de un creador
+exports.getMyQRCodes = async (req, res) => {
+  try {
+    const qrCodes = await QRCode.find({ creator: req.user._id })
+      .populate('group', 'name description')
+      .sort({ createdAt: -1 });
+
+    res.json({
+      success: true,
+      data: qrCodes
+    });
+  } catch (error) {
+    console.error('Error en getMyQRCodes:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo QR codes'
+    });
+  }
+};
+
+// Desactivar QR
+exports.deactivateQR = async (req, res) => {
+  try {
+    const { qrId } = req.params;
+
+    const qr = await QRCode.findById(qrId);
+    if (!qr) {
+      return res.status(404).json({
+        success: false,
+        message: 'QR no encontrado'
+      });
+    }
+
+    // Verificar propiedad
+    if (qr.creator.toString() !== req.user._id.toString() && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes permiso para desactivar este QR'
+      });
+    }
+
+    qr.isActive = false;
+    await qr.save();
+
+    res.json({
+      success: true,
+      message: 'QR desactivado exitosamente'
+    });
+  } catch (error) {
+    console.error('Error en deactivateQR:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error desactivando QR'
+    });
+  }
+}; 
+================================= 
+src\controllers\videoController.js 
+================================= 
+ 
+const Video = require('../models/Video');
+const Group = require('../models/Group');
+const User = require('../models/User');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const { processVideoToHLS } = require('../services/videoProcessor');
+
+// Subir video
+exports.uploadVideo = async (req, res) => {
+  try {
+    const { groupId, title, description } = req.body;
+    
+    if (!req.file) {
+      return res.status(400).json({
+        success: false,
+        message: 'No se ha subido ningún archivo'
+      });
+    }
+
+    // Verificar grupo
+    const group = await Group.findById(groupId);
+    if (!group) {
+      return res.status(404).json({
+        success: false,
+        message: 'Grupo no encontrado'
+      });
+    }
+
+    // Verificar propiedad
+    if (group.creator.toString() !== req.user._id.toString() && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes permiso para subir videos a este grupo'
+      });
+    }
+
+    // Generar clave de cifrado AES-128 (16 bytes para AES-128)
+    const encryptionKey = crypto.randomBytes(16).toString('hex');
+    
+    // Crear video en DB
+    const video = new Video({
+      title: title || req.file.originalname,
+      description: description || '',
+      filename: req.file.filename,
+      originalName: req.file.originalname,
+      group: groupId,
+      uploadedBy: req.user._id,
+      size: req.file.size,
+      mimeType: req.file.mimetype,
+      encryptionKey: encryptionKey,
+      isProcessed: false
+    });
+
+    await video.save();
+
+    // Procesar video a HLS en segundo plano (asíncrono)
+    // Podrías usar un job queue (Bull, RabbitMQ) para esto
+    processVideoToHLS(req.file.path, video._id, encryptionKey)
+      .then(() => {
+        console.log(`✅ Video ${video._id} procesado exitosamente`);
+      })
+      .catch((error) => {
+        console.error(`❌ Error procesando video ${video._id}:`, error);
+      });
+
+    // Agregar video al grupo
+    group.videos.push(video._id);
+    await group.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Video subido exitosamente, procesando en segundo plano',
+      data: {
+        video: video,
+        processingStatus: 'pending'
+      }
+    });
+  } catch (error) {
+    console.error('Error en uploadVideo:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error subiendo video'
+    });
+  }
+};
+
+// Obtener videos de un grupo (con URLs firmadas)
+exports.getGroupVideos = async (req, res) => {
+  try {
+    const { groupId } = req.params;
+
+    // Verificar acceso al grupo
+    const group = await Group.findById(groupId);
+    if (!group) {
+      return res.status(404).json({
+        success: false,
+        message: 'Grupo no encontrado'
+      });
+    }
+
+    const hasAccess = req.user.accessibleGroups.includes(groupId) || 
+                     req.user._id.toString() === group.creator.toString() ||
+                     req.user.role === 'admin';
+
+    if (!hasAccess && !group.isPublic) {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes acceso a este grupo'
+      });
+    }
+
+    // Obtener videos
+    const videos = await Video.find({ 
+      group: groupId,
+      isProcessed: true 
+    }).sort({ createdAt: -1 });
+
+    // Generar URLs firmadas para cada video
+    const videosWithSignedUrls = videos.map(video => {
+      const token = crypto
+        .createHmac('sha256', process.env.JWT_SECRET)
+        .update(`${video._id}-${req.user._id}-${Date.now()}`)
+        .digest('hex');
+
+      return {
+        ...video.toObject(),
+        // URL del manifiesto HLS con token
+        hlsUrl: `/api/videos/${video._id}/playlist.m3u8?token=${token}&userId=${req.user._id}`,
+        // URL del thumbnail
+        thumbnailUrl: video.thumbnail ? `/uploads/thumbnails/${video.thumbnail}` : null
+      };
+    });
+
+    res.json({
+      success: true,
+      data: videosWithSignedUrls
+    });
+  } catch (error) {
+    console.error('Error en getGroupVideos:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo videos'
+    });
+  }
+};
+
+// Obtener manifiesto HLS (playlist.m3u8)
+exports.getHLSPlaylist = async (req, res) => {
+  try {
+    const { videoId } = req.params;
+    const { token, userId } = req.query;
+
+    // Verificar token
+    const expectedToken = crypto
+      .createHmac('sha256', process.env.JWT_SECRET)
+      .update(`${videoId}-${userId}-${Date.now()}`)
+      .digest('hex');
+
+    // El token debe ser válido (simplificado, en producción guardar en DB)
+    // Aquí solo verificamos que exista
+    if (!token) {
+      return res.status(401).json({
+        success: false,
+        message: 'Token requerido'
+      });
+    }
+
+    // Verificar usuario
+    const user = await User.findById(userId);
+    if (!user || !user.isActive) {
+      return res.status(401).json({
+        success: false,
+        message: 'Usuario inválido'
+      });
+    }
+
+    // Verificar sesión
+    if (user.sessionExpires && new Date() > user.sessionExpires) {
+      return res.status(401).json({
+        success: false,
+        message: 'Sesión expirada'
+      });
+    }
+
+    // Obtener video
+    const video = await Video.findById(videoId).select('+encryptionKey');
+    if (!video) {
+      return res.status(404).json({
+        success: false,
+        message: 'Video no encontrado'
+      });
+    }
+
+    // Verificar acceso al grupo
+    const group = await Group.findById(video.group);
+    const hasAccess = user.accessibleGroups.includes(video.group) || 
+                     user.role === 'admin';
+
+    if (!hasAccess) {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes acceso a este video'
+      });
+    }
+
+    // Leer el archivo playlist.m3u8
+    const playlistPath = video.hlsPath;
+    if (!playlistPath || !fs.existsSync(playlistPath)) {
+      return res.status(404).json({
+        success: false,
+        message: 'Playlist no encontrada'
+      });
+    }
+
+    // Leer y modificar la playlist para incluir la clave
+    let playlistContent = fs.readFileSync(playlistPath, 'utf8');
+    
+    // Reemplazar la URL de la clave con una URL firmada
+    const keyUrl = `/api/videos/${videoId}/key?token=${token}&userId=${userId}`;
+    playlistContent = playlistContent.replace(
+      /URI="[^"]*"/,
+      `URI="${keyUrl}"`
+    );
+
+    // Reemplazar segmentos con URLs firmadas
+    playlistContent = playlistContent.replace(
+      /(segment_\d+\.ts)/g,
+      (match) => `/api/videos/${videoId}/segment/${match}?token=${token}&userId=${userId}`
+    );
+
+    // Incrementar vistas
+    video.views += 1;
+    await video.save();
+
+    res.set('Content-Type', 'application/vnd.apple.mpegurl');
+    res.send(playlistContent);
+  } catch (error) {
+    console.error('Error en getHLSPlaylist:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo playlist'
+    });
+  }
+};
+
+// Obtener clave de cifrado
+exports.getEncryptionKey = async (req, res) => {
+  try {
+    const { videoId } = req.params;
+    const { token, userId } = req.query;
+
+    // Verificar token y usuario (similar al método anterior)
+    if (!token || !userId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Token y userId requeridos'
+      });
+    }
+
+    const user = await User.findById(userId);
+    if (!user || !user.isActive || (user.sessionExpires && new Date() > user.sessionExpires)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Sesión inválida o expirada'
+      });
+    }
+
+    const video = await Video.findById(videoId).select('+encryptionKey');
+    if (!video) {
+      return res.status(404).json({
+        success: false,
+        message: 'Video no encontrado'
+      });
+    }
+
+    // Verificar acceso
+    const group = await Group.findById(video.group);
+    const hasAccess = user.accessibleGroups.includes(video.group) || 
+                     user.role === 'admin';
+
+    if (!hasAccess) {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes acceso a este video'
+      });
+    }
+
+    // Devolver la clave en formato HEX (16 bytes para AES-128)
+    const keyBuffer = Buffer.from(video.encryptionKey, 'hex');
+    res.set('Content-Type', 'application/octet-stream');
+    res.send(keyBuffer);
+  } catch (error) {
+    console.error('Error en getEncryptionKey:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo clave'
+    });
+  }
+};
+
+// Obtener segmento de video
+exports.getVideoSegment = async (req, res) => {
+  try {
+    const { videoId, segment } = req.params;
+    const { token, userId } = req.query;
+
+    // Verificaciones similares
+    if (!token || !userId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Token y userId requeridos'
+      });
+    }
+
+    const user = await User.findById(userId);
+    if (!user || !user.isActive || (user.sessionExpires && new Date() > user.sessionExpires)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Sesión inválida o expirada'
+      });
+    }
+
+    const video = await Video.findById(videoId);
+    if (!video) {
+      return res.status(404).json({
+        success: false,
+        message: 'Video no encontrado'
+      });
+    }
+
+    // Ruta del segmento
+    const segmentPath = path.join(video.segmentsPath, segment);
+    if (!fs.existsSync(segmentPath)) {
+      return res.status(404).json({
+        success: false,
+        message: 'Segmento no encontrado'
+      });
+    }
+
+    res.sendFile(segmentPath);
+  } catch (error) {
+    console.error('Error en getVideoSegment:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error obteniendo segmento'
+    });
+  }
+};
+
+// Eliminar video
+exports.deleteVideo = async (req, res) => {
+  try {
+    const { videoId } = req.params;
+
+    const video = await Video.findById(videoId);
+    if (!video) {
+      return res.status(404).json({
+        success: false,
+        message: 'Video no encontrado'
+      });
+    }
+
+    // Verificar propiedad
+    const group = await Group.findById(video.group);
+    if (group.creator.toString() !== req.user._id.toString() && req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'No tienes permiso para eliminar este video'
+      });
+    }
+
+    // Eliminar archivos físicos
+    try {
+      // Eliminar archivo original
+      if (video.filename && fs.existsSync(path.join(process.env.UPLOAD_PATH, video.filename))) {
+        fs.unlinkSync(path.join(process.env.UPLOAD_PATH, video.filename));
+      }
+      
+      // Eliminar archivos HLS
+      if (video.hlsPath && fs.existsSync(video.hlsPath)) {
+        fs.unlinkSync(video.hlsPath);
+      }
+      
+      // Eliminar carpeta de segmentos
+      if (video.segmentsPath && fs.existsSync(video.segmentsPath)) {
+        fs.rmSync(video.segmentsPath, { recursive: true, force: true });
+      }
+    } catch (err) {
+      console.error('Error eliminando archivos:', err);
+    }
+
+    // Eliminar de la base de datos
+    await video.deleteOne();
+
+    // Eliminar del grupo
+    await Group.findByIdAndUpdate(video.group, {
+      $pull: { videos: videoId }
+    });
+
+    res.json({
+      success: true,
+      message: 'Video eliminado exitosamente'
+    });
+  } catch (error) {
+    console.error('Error en deleteVideo:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Error eliminando video'
+    });
+  }
+}; 
+================================= 
+src\middlewares\auth.js 
+================================= 
+ 
+const jwt = require('jsonwebtoken');
+const User = require('../models/User');
+
+const authMiddleware = async (req, res, next) => {
+  try {
+    const token = req.headers.authorization?.split(' ')[1];
+    
+    if (!token) {
+      return res.status(401).json({ 
+        success: false, 
+        message: 'No autorizado - Token requerido' 
+      });
+    }
+
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const user = await User.findById(decoded.id).select('-password');
+    
+    if (!user || !user.isActive) {
+      return res.status(401).json({ 
+        success: false, 
+        message: 'Usuario no encontrado o inactivo' 
+      });
+    }
+
+    // Verificar que la sesión no haya expirado
+    if (user.sessionExpires && new Date() > user.sessionExpires) {
+      return res.status(401).json({ 
+        success: false, 
+        message: 'Sesión expirada - Por favor inicie sesión nuevamente' 
+      });
+    }
+
+    req.user = user;
+    next();
+  } catch (error) {
+    return res.status(401).json({ 
+      success: false, 
+      message: 'Token inválido o expirado' 
+    });
+  }
+};
+
+// Middleware para verificar roles
+const checkRole = (...roles) => {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({ 
+        success: false, 
+        message: 'No autorizado' 
+      });
+    }
+    
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({ 
+        success: false, 
+        message: `Acceso denegado - Rol requerido: ${roles.join(', ')}` 
+      });
+    }
+    
+    next();
+  };
+};
+
+// Middleware para verificar créditos
+const checkCredits = (amount = 1) => {
+  return async (req, res, next) => {
+    try {
+      if (!req.user.hasCredits(amount)) {
+        return res.status(402).json({ 
+          success: false, 
+          message: `Créditos insuficientes. Necesitas ${amount} crédito(s)` 
+        });
+      }
+      next();
+    } catch (error) {
+      return res.status(500).json({ 
+        success: false, 
+        message: 'Error verificando créditos' 
+      });
+    }
+  };
+};
+
+module.exports = { authMiddleware, checkRole, checkCredits }; 
+================================= 
+src\middlewares\sessionTimer.js 
+================================= 
+ 
+const User = require('../models/User');
+
+// Middleware para verificar tiempo de sesión
+const sessionTimer = async (req, res, next) => {
+  try {
+    if (!req.user) return next();
+
+    // Verificar si la sesión ha expirado
+    if (req.user.sessionExpires && new Date() > req.user.sessionExpires) {
+      // Limpiar la sesión
+      req.user.sessionToken = null;
+      req.user.sessionExpires = null;
+      await req.user.save();
+      
+      return res.status(401).json({
+        success: false,
+        message: '⏰ Tiempo de sesión expirado (20 minutos). Por favor inicie sesión nuevamente.',
+        code: 'SESSION_EXPIRED'
+      });
+    }
+
+    // Si la sesión está activa, renovar el tiempo? 
+    // (Opcional: renovar solo si faltan menos de 5 minutos)
+    const timeRemaining = new Date(req.user.sessionExpires) - new Date();
+    if (timeRemaining < 5 * 60 * 1000 && timeRemaining > 0) {
+      // Extender 5 minutos más (hasta 20 total)
+      req.user.sessionExpires = new Date(Date.now() + 20 * 60 * 1000);
+      await req.user.save();
+    }
+
+    next();
+  } catch (error) {
+    next(error);
+  }
+};
+
+module.exports = { sessionTimer }; 
+================================= 
+src\models\Group.js 
+================================= 
+ 
+const mongoose = require('mongoose');
+
+const groupSchema = new mongoose.Schema({
+  name: { 
+    type: String, 
+    required: true,
+    trim: true
+  },
+  description: { 
+    type: String,
+    trim: true
+  },
+  creator: { 
+    type: mongoose.Schema.Types.ObjectId, 
+    ref: 'User',
+    required: true
+  },
+  videos: [{ 
+    type: mongoose.Schema.Types.ObjectId, 
+    ref: 'Video' 
+  }],
+  qrCode: { 
+    type: mongoose.Schema.Types.ObjectId, 
+    ref: 'QRCode' 
+  },
+  isPublic: { 
+    type: Boolean, 
+    default: false 
+  },
+  allowedViewers: [{ 
+    type: mongoose.Schema.Types.ObjectId, 
+    ref: 'User' 
+  }],
+  totalViews: { 
+    type: Number, 
+    default: 0 
+  }
+}, {
+  timestamps: true
+});
+
+// Índices para búsquedas rápidas
+groupSchema.index({ creator: 1 });
+groupSchema.index({ name: 'text' });
+
+module.exports = mongoose.model('Group', groupSchema); 
+================================= 
+src\models\QRCode.js 
+================================= 
+ 
+const mongoose = require('mongoose');
+const { v4: uuidv4 } = require('uuid');
+
+const qrCodeSchema = new mongoose.Schema({
+  code: { 
+    type: String, 
+    required: true, 
+    unique: true,
+    default: () => uuidv4()
+  },
+  group: { 
+    type: mongoose.Schema.Types.ObjectId, 
+    ref: 'Group',
+    required: true
+  },
+  creator: { 
+    type: mongoose.Schema.Types.ObjectId, 
+    ref: 'User',
+    required: true
+  },
+  creditsCost: { 
+    type: Number, 
+    default: 1,
+    min: 1
+  },
+  maxUses: { 
+    type: Number, 
+    default: 50,
+    min: 1
+  },
+  usedCount: { 
+    type: Number, 
+    default: 0 
+  },
+  expiresAt: { 
+    type: Date, 
+    required: true,
+    default: () => new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) // 7 días
+  },
+  isActive: { 
+    type: Boolean, 
+    default: true 
+  },
+  // 🆕 Para control de acceso por usuario
+  usedBy: [{
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    accessedAt: { type: Date, default: Date.now }
+  }]
+}, {
+  timestamps: true
+});
+
+// Método para verificar si aún es válido
+qrCodeSchema.methods.isValid = function() {
+  return this.isActive && 
+         this.usedCount < this.maxUses && 
+         new Date() < this.expiresAt;
+};
+
+// Método para registrar uso
+qrCodeSchema.methods.registerUse = async function(userId) {
+  if (!this.isValid()) {
+    throw new Error('QR inválido o expirado');
+  }
+  
+  this.usedCount += 1;
+  this.usedBy.push({ userId, accessedAt: new Date() });
+  await this.save();
+  
+  return this;
+};
+
+module.exports = mongoose.model('QRCode', qrCodeSchema); 
+================================= 
+src\models\User.js 
+================================= 
+ 
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+
+const userSchema = new mongoose.Schema({
+  username: { 
+    type: String, 
+    required: true, 
+    unique: true,
+    trim: true,
+    minlength: 3,
+    maxlength: 30
+  },
+  email: { 
+    type: String, 
+    required: true, 
+    unique: true,
+    lowercase: true,
+    match: /^\S+@\S+\.\S+$/
+  },
+  password: { 
+    type: String, 
+    required: true,
+    minlength: 6
+  },
+  role: { 
+    type: String, 
+    enum: ['admin', 'creator', 'viewer'], 
+    default: 'viewer' 
+  },
+  credits: { 
+    type: Number, 
+    default: 0,
+    min: 0
+  },
+  accessibleGroups: [{ 
+    type: mongoose.Schema.Types.ObjectId, 
+    ref: 'Group' 
+  }],
+  accessHistory: [{
+    groupId: { type: mongoose.Schema.Types.ObjectId, ref: 'Group' },
+    creatorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    accessedAt: { type: Date, default: Date.now },
+    creditsConsumed: { type: Number, default: 1 }
+  }],
+  isActive: { 
+    type: Boolean, 
+    default: true 
+  },
+  sessionToken: { type: String },
+  sessionExpires: { type: Date }
+}, {
+  timestamps: true
+});
+
+// Hash password antes de guardar
+userSchema.pre('save', async function(next) {
+  if (!this.isModified('password')) return next();
+  
+  try {
+    const salt = await bcrypt.genSalt(10);
+    this.password = await bcrypt.hash(this.password, salt);
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Método para comparar password
+userSchema.methods.comparePassword = async function(candidatePassword) {
+  return await bcrypt.compare(candidatePassword, this.password);
+};
+
+// Método para verificar si tiene créditos suficientes
+userSchema.methods.hasCredits = function(amount = 1) {
+  return this.credits >= amount;
+};
+
+// Método para consumir créditos
+userSchema.methods.consumeCredits = async function(amount = 1) {
+  if (!this.hasCredits(amount)) {
+    throw new Error('Créditos insuficientes');
+  }
+  this.credits -= amount;
+  await this.save();
+  return this.credits;
+};
+
+module.exports = mongoose.model('User', userSchema); 
+================================= 
+src\models\Video.js 
+================================= 
+ 
+const mongoose = require('mongoose');
+
+const videoSchema = new mongoose.Schema({
+  title: { 
+    type: String, 
+    required: true,
+    trim: true
+  },
+  description: { 
+    type: String,
+    trim: true
+  },
+  filename: { 
+    type: String, 
+    required: true 
+  },
+  originalName: { 
+    type: String, 
+    required: true 
+  },
+  group: { 
+    type: mongoose.Schema.Types.ObjectId, 
+    ref: 'Group',
+    required: true
+  },
+  uploadedBy: { 
+    type: mongoose.Schema.Types.ObjectId, 
+    ref: 'User',
+    required: true
+  },
+  duration: { 
+    type: Number, 
+    default: 0 
+  },
+  size: { 
+    type: Number, 
+    default: 0 
+  },
+  mimeType: { 
+    type: String,
+    default: 'video/mp4'
+  },
+  // 🆕 SEGURIDAD: Cifrado y HLS
+  encryptionKey: { 
+    type: String, 
+    select: false // No se devuelve en queries normales
+  },
+  hlsPath: { 
+    type: String // Ruta al archivo .m3u8
+  },
+  segmentsPath: { 
+    type: String // Ruta a la carpeta de segmentos
+  },
+  thumbnail: { 
+    type: String // URL del thumbnail
+  },
+  views: { 
+    type: Number, 
+    default: 0 
+  },
+  isProcessed: { 
+    type: Boolean, 
+    default: false 
+  },
+  // 🆕 Para control de acceso temporal
+  accessToken: { 
+    type: String,
+    select: false
+  },
+  tokenExpires: { 
+    type: Date,
+    select: false
+  }
+}, {
+  timestamps: true
+});
+
+// Índices
+videoSchema.index({ group: 1 });
+videoSchema.index({ uploadedBy: 1 });
+
+module.exports = mongoose.model('Video', videoSchema); 
+================================= 
+src\routes\adminRoutes.js 
+================================= 
+ 
+const express = require('express');
+const router = express.Router();
+const adminController = require('../controllers/adminController');
+const { authMiddleware, checkRole } = require('../middlewares/auth');
+
+// Todas las rutas de admin requieren autenticación y rol admin
+router.use(authMiddleware, checkRole('admin'));
+
+router.post('/assign-role', adminController.assignRole);
+router.post('/give-credits', adminController.giveCredits);
+router.get('/stats', adminController.getSystemStats);
+router.get('/users', adminController.getAllUsers);
+router.get('/groups', adminController.getAllGroups);
+
+module.exports = router; 
+================================= 
+src\routes\authRoutes.js 
+================================= 
+ 
+const express = require('express');
+const router = express.Router();
+const authController = require('../controllers/authController');
+const { authMiddleware } = require('../middlewares/auth');
+
+// Rutas públicas
+router.post('/register', authController.registerFromQR);
+router.post('/login', authController.loginFromQR);
+router.post('/login-normal', authController.loginNormal);
+
+// Rutas protegidas
+router.post('/logout', authMiddleware, authController.logout);
+router.get('/session', authMiddleware, authController.checkSession);
+
+module.exports = router; 
+================================= 
+src\routes\groupRoutes.js 
+================================= 
+ 
+const express = require('express');
+const router = express.Router();
+const groupController = require('../controllers/groupController');
+const { authMiddleware, checkRole } = require('../middlewares/auth');
+
+// Todas las rutas de grupos requieren autenticación
+router.use(authMiddleware);
+
+router.post('/', checkRole('creator', 'admin'), groupController.createGroup);
+router.get('/my-groups', groupController.getMyGroups);
+router.get('/accessible', groupController.getAccessibleGroups);
+router.get('/:groupId', groupController.getGroupById);
+router.put('/:groupId', groupController.updateGroup);
+router.delete('/:groupId', groupController.deleteGroup);
+
+module.exports = router; 
+================================= 
+src\routes\qrRoutes.js 
+================================= 
+ 
+const express = require('express');
+const router = express.Router();
+const qrController = require('../controllers/qrController');
+const { authMiddleware, checkRole } = require('../middlewares/auth');
+
+// Ruta pública para información del QR
+router.get('/info/:qrCode', qrController.getQRInfo);
+
+// Rutas protegidas
+router.use(authMiddleware);
+
+router.post('/generate', checkRole('creator', 'admin'), qrController.generateQR);
+router.get('/my-qrs', qrController.getMyQRCodes);
+router.put('/:qrId/deactivate', qrController.deactivateQR);
+
+module.exports = router; 
+================================= 
+src\routes\videoRoutes.js 
+================================= 
+ 
+const express = require('express');
+const router = express.Router();
+const videoController = require('../controllers/videoController');
+const { authMiddleware, checkRole } = require('../middlewares/auth');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+
+// Configurar multer para subida de videos
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    const uploadPath = process.env.UPLOAD_PATH || './uploads';
+    if (!fs.existsSync(uploadPath)) {
+      fs.mkdirSync(uploadPath, { recursive: true });
+    }
+    cb(null, uploadPath);
+  },
+  filename: (req, file, cb) => {
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+    cb(null, uniqueSuffix + path.extname(file.originalname));
+  }
+});
+
+const upload = multer({
+  storage: storage,
+  limits: {
+    fileSize: 1024 * 1024 * 1024 // 1GB
+  },
+  fileFilter: (req, file, cb) => {
+    const allowedTypes = ['video/mp4', 'video/mpeg', 'video/quicktime', 'video/x-msvideo'];
+    if (allowedTypes.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Formato de video no soportado'), false);
+    }
+  }
+});
+
+// Rutas protegidas
+router.use(authMiddleware);
+
+// Subir video (solo creadores y admins)
+router.post('/upload', 
+  checkRole('creator', 'admin'),
+  upload.single('video'),
+  videoController.uploadVideo
+);
+
+// Obtener videos de un grupo
+router.get('/group/:groupId', videoController.getGroupVideos);
+
+// Streaming HLS (con protección)
+router.get('/:videoId/playlist.m3u8', videoController.getHLSPlaylist);
+router.get('/:videoId/key', videoController.getEncryptionKey);
+router.get('/:videoId/segment/:segment', videoController.getVideoSegment);
+
+// Eliminar video
+router.delete('/:videoId', videoController.deleteVideo);
+
+module.exports = router; 
+================================= 
+src\services\videoProcessor.js 
+================================= 
+ 
+const ffmpeg = require('fluent-ffmpeg');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const Video = require('../models/Video');
+
+// Procesar video a HLS con cifrado AES-128
+exports.processVideoToHLS = async (inputPath, videoId, encryptionKey) => {
+  return new Promise((resolve, reject) => {
+    try {
+      // Crear carpetas necesarias
+      const hlsDir = path.join(process.env.HLS_PATH || './hls', videoId.toString());
+      if (!fs.existsSync(hlsDir)) {
+        fs.mkdirSync(hlsDir, { recursive: true });
+      }
+
+      const segmentsDir = path.join(hlsDir, 'segments');
+      if (!fs.existsSync(segmentsDir)) {
+        fs.mkdirSync(segmentsDir, { recursive: true });
+      }
+
+      // Crear archivo de clave
+      const keyPath = path.join(hlsDir, 'key.bin');
+      const keyBuffer = Buffer.from(encryptionKey, 'hex');
+      fs.writeFileSync(keyPath, keyBuffer);
+
+      // Crear archivo de info de clave (para FFmpeg)
+      const keyInfoPath = path.join(hlsDir, 'key.info');
+      const keyInfoContent = `${keyPath}\n${keyPath}\n${crypto.randomBytes(16).toString('hex')}`;
+      fs.writeFileSync(keyInfoPath, keyInfoContent);
+
+      // Ruta del archivo de salida HLS
+      const outputPath = path.join(hlsDir, 'playlist.m3u8');
+
+      // Configurar FFmpeg
+      ffmpeg(inputPath)
+        .outputOptions([
+          '-c:v libx264',
+          '-c:a aac',
+          '-hls_time 10',
+          '-hls_list_size 0',
+          '-hls_key_info_file', keyInfoPath,
+          '-hls_encryption', 'aes128',
+          '-hls_playlist_type vod',
+          '-hls_segment_filename', path.join(segmentsDir, 'segment_%03d.ts'),
+          '-movflags +faststart',
+          '-profile:v baseline',
+          '-level 3.0',
+          '-start_number 0'
+        ])
+        .output(outputPath)
+        .on('start', (commandLine) => {
+          console.log('Procesando video con FFmpeg:', commandLine);
+        })
+        .on('progress', (progress) => {
+          console.log(`Procesando: ${progress.percent || 0}%`);
+        })
+        .on('end', async () => {
+          try {
+            // Actualizar video en DB
+            const video = await Video.findById(videoId);
+            if (video) {
+              // Obtener duración
+              const probe = await new Promise((resolve, reject) => {
+                ffmpeg.ffprobe(inputPath, (err, metadata) => {
+                  if (err) reject(err);
+                  else resolve(metadata);
+                });
+              });
+
+              video.hlsPath = outputPath;
+              video.segmentsPath = segmentsDir;
+              video.duration = probe.format.duration || 0;
+              video.isProcessed = true;
+              await video.save();
+
+              console.log(`✅ Video ${videoId} procesado exitosamente`);
+              resolve({ videoId, hlsPath: outputPath });
+            }
+          } catch (error) {
+            console.error('Error actualizando video:', error);
+            reject(error);
+          }
+        })
+        .on('error', (err) => {
+          console.error('Error en FFmpeg:', err);
+          reject(err);
+        })
+        .run();
+    } catch (error) {
+      reject(error);
+    }
+  });
+};
+
+// Generar thumbnail
+exports.generateThumbnail = async (inputPath, outputPath, time = '00:00:01') => {
+  return new Promise((resolve, reject) => {
+    ffmpeg(inputPath)
+      .screenshots({
+        timestamps: [time],
+        filename: 'thumbnail.jpg',
+        folder: outputPath,
+        size: '320x180'
+      })
+      .on('end', () => {
+        resolve(path.join(outputPath, 'thumbnail.jpg'));
+      })
+      .on('error', (err) => {
+        reject(err);
+      });
+  });
+}; 
+Total archivos: 22 
